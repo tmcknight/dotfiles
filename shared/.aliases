@@ -1,4 +1,3 @@
-alias ls='eza --color=always --group-directories-first --icons=always'
 alias ll='eza -la --icons=always --octal-permissions --group-directories-first'
 alias l='eza -bGF --header --git --color=always --group-directories-first --icons=always'
 alias llm='eza -lbGd --header --git --sort=modified --color=always --group-directories-first --icons=always'
