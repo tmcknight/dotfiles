@@ -151,9 +151,9 @@ printf "\n"
 # --- Segment 5: context usage (gray / yellow / red) ---
 if [ -n "$used_pct" ]; then
   pct_int=$(printf "%.0f" "$used_pct")
-  if [ "$pct_int" -ge 50 ]; then
+  if [ "$pct_int" -ge 75 ]; then
     ctx_color="$fg_red"
-  elif [ "$pct_int" -ge 27 ]; then
+  elif [ "$pct_int" -ge 50 ]; then
     ctx_color="$fg_yellow"
   else
     ctx_color="$fg_gray"
