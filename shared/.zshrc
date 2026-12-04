@@ -82,3 +82,6 @@ export GLAMOUR_STYLE=dark
 [ -f ~/.git-signing.sh ] && source ~/.git-signing.sh
 setopt interactivecomments
 if [ -d /opt/homebrew/opt/libpq/bin ]; then export PATH="/opt/homebrew/opt/libpq/bin:$PATH"; fi
+
+# The .NET installer's /etc/paths.d entry is a literal "~/.dotnet/tools"; path_helper never expands it.
+path=("${path[@]/#\~\//$HOME/}")
