@@ -6,6 +6,8 @@
 #   rex-wt open REPO_PATH N   create (or reuse) the worktree for issue/PR N, then start Claude in it
 #   rex-wt rules REPO_PATH    show the branch rules for the repo, learning them first if needed
 #   rex-wt learn REPO_PATH    (re)learn the repo's branch rules with Claude
+#   rex-wt stale              list worktrees under ~/Developer/worktrees with their PR state
+#   rex-wt remove PATH...     remove worktrees and their local branches (never forced)
 #
 # Worktrees go to ~/Developer/worktrees/<repo>/<branch, slashes as dashes>.
 # Branch rules live in ~/.config/rex/branch-rules.json, keyed by owner/repo. Claude
@@ -228,8 +230,89 @@ cmd_repo_of() {
   return 0
 }
 
+# --- Cleanup -----------------------------------------------------------------
+
+# One line per worktree under $WT_ROOT:
+#   path  repo-name  branch  state  safe(1|0)  note
+# state: merged #N | closed #N | open #N | no commits | no PR | detached
+# safe:  PR merged/closed or nothing committed, and no local changes or unpushed work.
+cmd_stale() {
+  local wt main prs="" last_main="" branch state safe note n
+  [[ -d "$WT_ROOT" ]] || return 0
+  for wt in "$WT_ROOT"/*/*/; do
+    wt="${wt%/}"
+    [[ -e "$wt/.git" ]] || continue
+    main="$(cmd_repo_of "$wt")"; [[ -n "$main" ]] || continue
+    if [[ "$main" != "$last_main" ]]; then # one PR listing per repo
+      last_main="$main"
+      prs="$(gh pr list --repo "$(gh_slug "$main")" --state all --limit 300 \
+        --json number,state,headRefName 2>/dev/null || echo '[]')"
+    fi
+    branch="$(git -C "$wt" branch --show-current)"
+    note=""
+    [[ -n "$(git -C "$wt" status --porcelain 2>/dev/null | head -1)" ]] && note="uncommitted changes"
+    if [[ -z "$branch" ]]; then
+      state="detached"
+    else
+      local pr; pr="$(jq -r --arg b "$branch" '
+        [.[] | select(.headRefName == $b)] | sort_by(.state != "OPEN", -.number) | first
+        | if . then "\(.state | ascii_downcase) #\(.number)" else "" end' <<<"$prs")"
+      if [[ -n "$pr" ]]; then
+        state="$pr"
+      else
+        local base; base="$(git -C "$main" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
+        n="$(git -C "$wt" rev-list --count "$base..HEAD" 2>/dev/null || echo 1)"
+        if [[ "$n" == 0 ]]; then state="no commits"; else state="no PR"; fi
+      fi
+      # Unpushed work only matters while the branch is not merged.
+      if [[ "$state" != merged* ]] && git -C "$wt" rev-parse --verify -q '@{u}' >/dev/null; then
+        n="$(git -C "$wt" rev-list --count '@{u}..HEAD')"
+        [[ "$n" != 0 ]] && note="${note:+$note, }$n unpushed"
+      fi
+    fi
+    safe=0
+    case "$state" in merged* | closed* | "no commits") [[ -z "$note" ]] && safe=1 ;; esac
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$wt" "$(basename "$main")" "${branch:-(detached)}" "$state" "$safe" "$note"
+  done
+}
+
+cmd_remove() {
+  local wt main branch failed=0
+  for wt in "$@"; do
+    wt="${wt%/}"
+    case "$wt" in "$WT_ROOT"/*) ;; *) echo "✗ $wt: not under $WT_ROOT, skipped"; failed=1; continue ;; esac
+    main="$(cmd_repo_of "$wt")"
+    if [[ -z "$main" ]]; then echo "✗ $wt: not a git worktree, skipped"; failed=1; continue; fi
+    branch="$(git -C "$wt" branch --show-current)"
+    echo "→ $(basename "$main"): ${branch:-(detached)}"
+    # No --force: git refuses a worktree with changes, which is the point.
+    if ! git -C "$main" worktree remove "$wt"; then
+      echo "  ✗ kept (see above)"; failed=1; continue
+    fi
+    echo "  removed $wt"
+    if [[ -n "$branch" ]]; then
+      if git -C "$main" branch -d "$branch" >/dev/null 2>&1; then
+        echo "  deleted branch $branch"
+      else
+        # Squash merges leave the branch "unmerged" to git; trust GitHub's word instead.
+        local state; state="$(gh pr list --repo "$(gh_slug "$main")" --head "$branch" --state merged \
+          --json number --jq 'length' 2>/dev/null || echo 0)"
+        if [[ "$state" != 0 ]]; then
+          git -C "$main" branch -D "$branch" >/dev/null && echo "  deleted branch $branch (PR merged)"
+        else
+          echo "  kept branch $branch (not merged; delete with: git -C $main branch -D $branch)"
+        fi
+      fi
+    fi
+    rmdir "$(dirname "$wt")" 2>/dev/null || true
+  done
+  return "$failed"
+}
+
 case "${1:-}" in
   repos) cmd_repos ;;
+  stale) cmd_stale ;;
+  remove) shift; cmd_remove "$@" ;;
   repo-of) cmd_repo_of "${2:?usage: rex-wt repo-of DIR}" ;;
   learn) cmd_learn "${2:?usage: rex-wt learn REPO_PATH}" ;;
   rules) rules_for "${2:?usage: rex-wt rules REPO_PATH}" | jq . ;;
@@ -239,5 +322,5 @@ case "${1:-}" in
     FALLBACK_DIR="$2"
     trap 'die "command failed (line $LINENO)"' ERR
     cmd_open "$2" "$3" ;;
-  *) echo "usage: rex-wt repos | repo-of DIR | open REPO_PATH NUMBER | rules REPO_PATH | learn REPO_PATH" >&2; exit 2 ;;
+  *) echo "usage: rex-wt repos | repo-of DIR | open REPO_PATH NUMBER | rules REPO_PATH | learn REPO_PATH | stale | remove PATH..." >&2; exit 2 ;;
 esac

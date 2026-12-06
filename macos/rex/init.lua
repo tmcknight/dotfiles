@@ -133,3 +133,85 @@ rex.action{
   keywords = "github issue pull request pr branch worktree repo",
   run = function(ctx) new_worktree(ctx, true) end,
 }
+
+-- Clean Worktrees --------------------------------------------------------------
+-- Lists worktrees under ~/Developer/worktrees with their PR state. Ones whose PR
+-- is merged or closed (or that hold no commits) and have no local changes come
+-- pre-ticked. Ticked worktrees have their Rex tabs closed, then a tab runs
+-- `rex-wt remove`, which never forces: a worktree with changes is kept.
+
+local function blocks_in(dir)
+  local found = {}
+  local list = rex.call("session.list")
+  for _, s in ipairs((list and list.sessions) or {}) do
+    local bl = rex.call("session.list_blocks", { session_id = s.session_id })
+    for _, b in ipairs((bl and bl.blocks) or {}) do
+      local p = rex.call("block.method", { session_id = s.session_id, block_id = b.block_id, method = "process" })
+      local cwd = p and ((p.foreground and p.foreground.cwd) or (p.ancestors and p.ancestors[1] and p.ancestors[1].cwd))
+      if cwd and (cwd == dir or cwd:sub(1, #dir + 1) == dir .. "/") then
+        found[#found + 1] = { session_id = s.session_id, block_id = b.block_id }
+      end
+    end
+  end
+  return found
+end
+
+rex.action{
+  name = "gh_worktree_clean",
+  title = "Clean Worktrees",
+  description = "Remove worktrees whose PRs are merged or closed, and close their tabs.",
+  category = "Git",
+  keywords = "github worktree cleanup remove prune merged branch",
+  run = function(ctx)
+    local r, err = rex.exec({ RexWt, "stale" }, { timeout = 25 })
+    if not r then error("rex-wt stale: " .. tostring(err), 0) end
+    if not r.ok then error("rex-wt stale: " .. r.stderr, 0) end
+
+    local items, tabs = {}, {}
+    for line in r.stdout:gmatch("[^\n]+") do
+      local path, repo, branch, state, safe, note = line:match("^([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t?(.*)$")
+      if path then
+        tabs[path] = blocks_in(path)
+        local extra = {}
+        if note ~= "" then extra[#extra + 1] = note end
+        if #tabs[path] > 0 then extra[#extra + 1] = #tabs[path] .. " Rex pane(s) open" end
+        items[#items + 1] = {
+          id = path,
+          title = repo .. ": " .. branch,
+          subtitle = state .. (#extra > 0 and (" · " .. table.concat(extra, ", ")) or ""),
+          detail = safe == "1" and "safe" or nil,
+          icon = "branch",
+          selected = safe == "1",
+        }
+      end
+    end
+    if #items == 0 then error("No worktrees under ~/Developer/worktrees", 0) end
+
+    local picked, why, detail = rex.ui.pick{
+      title = "Remove worktrees", placeholder = "Ticked = merged or closed, no local changes",
+      items = items, multiple = true, confirm = "Remove",
+    }
+    if picked == nil then return no_answer(why, detail) end
+    if #picked == 0 then return end
+
+    -- Close tabs first so nothing is left running in a deleted directory.
+    for _, path in ipairs(picked) do
+      for _, b in ipairs(tabs[path] or {}) do
+        rex.call("block.close", b)
+      end
+    end
+
+    local argv = { RexWt, "remove" }
+    for _, path in ipairs(picked) do argv[#argv + 1] = path end
+    local w, werr = rex.call("session.new_window", {
+      session_id = ctx.session_id,
+      window_label = "cleanup",
+      focus = true,
+      layout = rex.layout.block{
+        flavor = "com.superlogical.terminal.shell",
+        options = { command = argv, cwd = os.getenv("HOME"), exit = { on_completion = false } },
+      },
+    })
+    if not w then error("cleanup tab: " .. tostring(werr), 0) end
+  end,
+}
