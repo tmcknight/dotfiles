@@ -186,7 +186,14 @@ rex.action{
         }
       end
     end
-    if #items == 0 then error("No worktrees under ~/Developer/worktrees", 0) end
+    if #items == 0 then
+      -- Not an error: say so in the palette, where Enter or Esc dismisses it.
+      rex.ui.pick{
+        title = "Clean Worktrees", confirm = "OK",
+        items = { { id = "none", title = "Nothing to clean", subtitle = "No worktrees under ~/Developer/worktrees", icon = "branch" } },
+      }
+      return
+    end
 
     local picked, why, detail = rex.ui.pick{
       title = "Remove worktrees", placeholder = "Ticked = merged or closed, no local changes",
