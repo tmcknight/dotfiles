@@ -138,7 +138,8 @@ rex.action{
 -- Lists worktrees under ~/Developer/worktrees with their PR state. Ones whose PR
 -- is merged or closed (or that hold no commits) and have no local changes come
 -- pre-ticked. Ticked worktrees have their Rex tabs closed, then a tab runs
--- `rex-wt remove`, which never forces: a worktree with changes is kept.
+-- `rex-wt remove`, which never forces: a worktree with changes is kept. The tab
+-- closes itself on success and stays open to show anything it kept.
 
 local function blocks_in(dir)
   local found = {}
@@ -201,7 +202,8 @@ rex.action{
       end
     end
 
-    local argv = { RexWt, "remove" }
+    -- --tab: the tab closes on success, and waits for Enter when something was kept.
+    local argv = { RexWt, "remove", "--tab" }
     for _, path in ipairs(picked) do argv[#argv + 1] = path end
     local w, werr = rex.call("session.new_window", {
       session_id = ctx.session_id,
@@ -209,7 +211,7 @@ rex.action{
       focus = true,
       layout = rex.layout.block{
         flavor = "com.superlogical.terminal.shell",
-        options = { command = argv, cwd = os.getenv("HOME"), exit = { on_completion = false } },
+        options = { command = argv, cwd = os.getenv("HOME") },
       },
     })
     if not w then error("cleanup tab: " .. tostring(werr), 0) end

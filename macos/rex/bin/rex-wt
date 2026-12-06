@@ -312,7 +312,16 @@ cmd_remove() {
 case "${1:-}" in
   repos) cmd_repos ;;
   stale) cmd_stale ;;
-  remove) shift; cmd_remove "$@" ;;
+  remove)
+    shift
+    if [[ "${1:-}" == --tab ]]; then # run in a Rex tab: close on success, pause on trouble
+      shift
+      if ! cmd_remove "$@"; then
+        printf '\nSome worktrees were kept. Press Enter to close this tab. '; read -r _ || true
+      fi
+    else
+      cmd_remove "$@"
+    fi ;;
   repo-of) cmd_repo_of "${2:?usage: rex-wt repo-of DIR}" ;;
   learn) cmd_learn "${2:?usage: rex-wt learn REPO_PATH}" ;;
   rules) rules_for "${2:?usage: rex-wt rules REPO_PATH}" | jq . ;;
