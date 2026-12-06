@@ -134,6 +134,12 @@ install_file "$SHARED_DIR/theme.omp.json" "$HOME/.config/oh-my-posh/theme.omp.js
 # installed path is a symlink to it.
 install_file "$SHARED_DIR/claude-statusline.sh" "$HOME/.claude/statusline-command.sh"
 
+# Rex terminal: config plus the issue/PR → worktree helper its actions call.
+# Reload a running server with `rex config reload`.
+install_file "$SCRIPT_DIR/rex/init.lua" "$HOME/.config/rex/init.lua"
+install_file "$SCRIPT_DIR/rex/bin/rex-wt" "$HOME/.config/rex/bin/rex-wt"
+install_file "$SCRIPT_DIR/rex/branch-rules.json" "$HOME/.config/rex/branch-rules.json"
+
 # Steps 9 and 10 are for a Mac someone sits at. A server has no Ghostty, and
 # nobody browsing it in Finder.
 if [ "$profile" = "server" ]; then

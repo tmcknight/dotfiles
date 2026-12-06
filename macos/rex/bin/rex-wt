@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# rex-wt — GitHub issue/PR → git worktree, for the Rex "New Worktree from Issue/PR" action.
+#
+#   rex-wt repos              list GitHub repos under ~/Developer as "name<TAB>path<TAB>owner/repo"
+#   rex-wt repo-of DIR        main checkout of the repo DIR is in (works from a worktree)
+#   rex-wt open REPO_PATH N   create (or reuse) the worktree for issue/PR N, then start Claude in it
+#   rex-wt rules REPO_PATH    show the branch rules for the repo, learning them first if needed
+#   rex-wt learn REPO_PATH    (re)learn the repo's branch rules with Claude
+#
+# Worktrees go to ~/Developer/worktrees/<repo>/<branch, slashes as dashes>.
+# Branch rules live in ~/.config/rex/branch-rules.json, keyed by owner/repo. Claude
+# writes an entry the first time a repo needs one; edit it by hand to override.
+set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS:$PATH"
+
+DEV="$HOME/Developer"
+WT_ROOT="$DEV/worktrees"
+RULES="${REX_WT_RULES:-$HOME/.config/rex/branch-rules.json}"
+FALLBACK_RULES='{"template":"{num}-{slug}","types":{},"default_type":"","source":"default: no branch rules found"}'
+
+FALLBACK_DIR=""
+die() {
+  printf '\n\033[31mrex-wt: %s\033[0m\n' "$*" >&2
+  # Inside a Rex tab, leave a shell instead of a dead pane.
+  if [[ -n "$FALLBACK_DIR" ]]; then echo "(dropping to a shell)"; cd "$FALLBACK_DIR"; exec "${SHELL:-zsh}" -l; fi
+  exit 1
+}
+
+gh_slug() { # owner/repo from origin's URL
+  git -C "$1" remote get-url origin 2>/dev/null |
+    sed -nE 's#^(git@github\.com:|https://github\.com/|ssh://git@github\.com/)([^/]+/[^/]+)$#\2#p' |
+    sed 's/\.git$//' || true
+}
+
+slugify() { # lowercase-dashed, at most 40 chars, cut at a word boundary
+  local s out=""
+  s="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')"
+  local IFS=-
+  for w in $s; do
+    if [[ -z "$out" ]]; then out="$w"
+    elif (( ${#out} + 1 + ${#w} <= 40 )); then out="$out-$w"
+    else break; fi
+  done
+  printf '%s' "${out:0:40}"
+}
+
+cmd_repos() {
+  find "$DEV" -maxdepth 4 -name .git -type d -not -path "$WT_ROOT/*" -not -path '*/node_modules/*' 2>/dev/null |
+    sort | while read -r g; do
+      repo="${g%/.git}"
+      slug="$(gh_slug "$repo")"
+      if [[ -n "$slug" ]]; then printf '%s\t%s\t%s\n' "$(basename "$repo")" "$repo" "$slug"; fi
+    done
+}
+
+# --- Branch rules ------------------------------------------------------------
+
+# What a repo says about branch names: doc lines that mention branches, plus
+# the newest branch names on origin, so Claude sees the rule and the practice.
+branch_context() { # repo
+  local repo="$1" f
+  echo "## Default branch"
+  git -C "$repo" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo "unknown"
+  for f in AGENTS.md CLAUDE.md CONTRIBUTING.md .github/CONTRIBUTING.md docs/CONTRIBUTING.md docs/sdlc.md README.md; do
+    [[ -f "$repo/$f" ]] || continue
+    if grep -q -i -E 'branch' "$repo/$f"; then
+      echo; echo "## $f (lines mentioning branches)"
+      grep -n -i -E -C2 'branch' "$repo/$f" | head -80
+    fi
+  done
+  echo; echo "## Most recent branches on origin"
+  git -C "$repo" for-each-ref --sort=-committerdate --count=60 --format='%(refname:lstrip=3)' refs/remotes/origin/ |
+    grep -v -x HEAD || true
+}
+
+LEARN_PROMPT='You infer how a git repository names branches for GitHub issues.
+You get excerpts of the repo docs and its newest branch names. Return the
+naming rule for a new branch that works on one issue.
+
+- template: uses {num} (issue number) and {slug} (short dashed title), and
+  {type} when branch names start with a kind of change. Example templates:
+  "{type}/{num}/{slug}", "{num}-{slug}", "issue-{num}/{slug}".
+  Written docs win over observed practice. With neither, use "{num}-{slug}".
+- types: maps a lowercase GitHub issue type or label name (bug, task, story,
+  spike, epic, feature, enhancement, documentation, chore, ...) to the {type}
+  prefix the repo uses. Empty object when the template has no {type}.
+- default_type: the {type} prefix when nothing matches. "" when no {type}.
+- base: the branch new work starts from when the docs say so (e.g. "dev"),
+  else null, meaning the default branch.
+- source: one short sentence naming where the rule came from.'
+
+LEARN_SCHEMA='{"type":"object","additionalProperties":false,
+ "required":["template","types","default_type","base","source"],
+ "properties":{
+  "template":{"type":"string"},
+  "types":{"type":"object","additionalProperties":{"type":"string"}},
+  "default_type":{"type":"string"},
+  "base":{"type":["string","null"]},
+  "source":{"type":"string"}}}'
+
+cmd_learn() { # repo -> writes the rules entry, prints it
+  local repo="$1" slug rules
+  slug="$(gh_slug "$repo")"; [[ -n "$slug" ]] || die "$repo has no GitHub origin"
+  echo "→ learning branch rules for $slug with Claude (one time)" >&2
+  rules="$(branch_context "$repo" |
+    claude -p --model haiku --tools "" --strict-mcp-config \
+      --system-prompt "$LEARN_PROMPT" --output-format json --json-schema "$LEARN_SCHEMA" 2>/dev/null |
+    jq -c '.structured_output // empty')" || true
+  if [[ -z "$rules" ]] || ! jq -e '.template | test("\\{num\\}")' <<<"$rules" >/dev/null; then
+    echo "  (Claude gave no usable rule; using {num}-{slug})" >&2
+    rules="$FALLBACK_RULES"
+  fi
+  rules="$(jq -c --arg at "$(date +%F)" '. + {learned_at: $at} | .types |= with_entries(.key |= ascii_downcase)' <<<"$rules")"
+  mkdir -p "$(dirname "$RULES")"
+  [[ -s "$RULES" ]] || echo '{}' >"$RULES"
+  # Write in place (not mv) so a symlinked rules file, as from dotfiles, stays a link.
+  local tmp; tmp="$(mktemp)"
+  jq --arg k "$slug" --argjson v "$rules" '.[$k] = $v' "$RULES" >"$tmp" && cat "$tmp" >"$RULES"; rm -f "$tmp"
+  jq . <<<"$rules"
+}
+
+rules_for() { # repo -> rules JSON (learned on first use)
+  local slug; slug="$(gh_slug "$1")"
+  local r=""; [[ -s "$RULES" ]] && r="$(jq -c --arg k "$slug" '.[$k] // empty' "$RULES")"
+  if [[ -z "$r" ]]; then cmd_learn "$1" >/dev/null; r="$(jq -c --arg k "$slug" '.[$k]' "$RULES")"; fi
+  printf '%s' "$r"
+}
+
+# Branch for a new issue branch: issue type first, then labels, pick {type}.
+issue_branch() { # rules num title "type,label1,label2"
+  local rules="$1" num="$2" desc type branch
+  desc="$(slugify "$3")"
+  type="$(jq -r --arg kinds "$4" '
+    . as $r | ($kinds | ascii_downcase | split(",") | map(select(. != "")) ) as $k
+    | ([ $k[] | $r.types[.] // empty ] | first) // $r.default_type' <<<"$rules")"
+  branch="$(jq -r --arg num "$num" --arg slug "$desc" --arg type "$type" '
+    .template | gsub("\\{num\\}"; $num) | gsub("\\{slug\\}"; $slug) | gsub("\\{type\\}"; $type)' <<<"$rules")"
+  branch="$(sed -E 's#//+#/#g; s#^/##; s#/$##' <<<"$branch")" # an empty {type} leaves stray slashes
+  git check-ref-format --branch "$branch" >/dev/null 2>&1 || branch="$num-$desc"
+  printf '%s' "$branch"
+}
+
+existing_worktree_for() { # repo branch -> path or empty
+  git -C "$1" worktree list --porcelain |
+    awk -v b="refs/heads/$2" '/^worktree /{p=substr($0,10)} $0=="branch " b {print p; exit}'
+}
+
+cmd_open() {
+  local repo="$1" num="${2#\#}"
+  [[ "$num" =~ ^[0-9]+$ ]] || die "not an issue/PR number: $2"
+  cd "$repo"
+  local slug name; slug="$(gh_slug "$repo")"; name="$(basename "$repo")"
+  [[ -n "$slug" ]] || die "$repo has no GitHub origin"
+
+  echo "→ $slug #$num"
+  local info is_pr title url kinds
+  info="$(gh api "repos/$slug/issues/$num" --jq '[(.pull_request != null), .title, .html_url,
+      ([(.type.name // empty)] + [.labels[].name] | join(","))] | @tsv')" ||
+    die "can't read #$num from $slug"
+  IFS=$'\t' read -r is_pr title url kinds <<<"$info"
+  echo "  $title"
+
+  echo "→ git fetch origin"
+  git fetch origin --prune --quiet
+
+  local branch base
+  if [[ "$is_pr" == true ]]; then
+    local pr; pr="$(gh pr view "$num" --repo "$slug" --json headRefName,isCrossRepository --jq '[.headRefName, .isCrossRepository] | @tsv')"
+    IFS=$'\t' read -r branch cross <<<"$pr"
+    if [[ "$cross" == true ]]; then # fork PR: pull its head into pr/<n>
+      branch="pr/$num"
+      git fetch origin "pull/$num/head:refs/remotes/origin/$branch" --quiet
+    fi
+    base="origin/$branch"
+  else
+    local rules; rules="$(rules_for "$repo")"
+    branch="$(issue_branch "$rules" "$num" "$title" "$kinds")"
+    # Someone may already have started this issue: reuse a remote branch that carries its number.
+    local found
+    found="$(git for-each-ref --format='%(refname:lstrip=3)' refs/remotes/origin/ |
+      grep -E "(^|/)$num(/|-)" | head -1 || true)"
+    if [[ -n "$found" ]]; then
+      branch="$found"; base="origin/$branch"
+    else
+      base="$(jq -r '.base // empty' <<<"$rules")"
+      if [[ -n "$base" ]] && git show-ref --verify --quiet "refs/remotes/origin/$base"; then
+        base="origin/$base"
+      else
+        base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
+      fi
+    fi
+  fi
+
+  local dir; dir="$(existing_worktree_for "$repo" "$branch")"
+  if [[ -n "$dir" ]]; then
+    echo "→ reusing worktree $dir"
+  else
+    dir="$WT_ROOT/$name/${branch//\//-}"
+    mkdir -p "$(dirname "$dir")"
+    if git show-ref --verify --quiet "refs/heads/$branch"; then
+      echo "→ worktree for existing branch $branch"
+      git worktree add "$dir" "$branch"
+    elif [[ "$base" == "origin/$branch" ]]; then
+      echo "→ worktree tracking $base"
+      git worktree add --track -b "$branch" "$dir" "$base"
+    else
+      echo "→ new branch $branch from $base"
+      git worktree add --no-track -b "$branch" "$dir" "$base"
+    fi
+  fi
+
+  cd "$dir"
+  rex window rename "#$num $(slugify "$title" | cut -c1-24)" >/dev/null 2>&1 || true
+
+  # --prefill puts the link in Claude's prompt without sending it. It is an
+  # undocumented flag (Claude Code 2.1.337); if it ever goes away, Claude starts empty.
+  # When Claude exits, the tab stays as a shell in the worktree.
+  trap - ERR
+  claude --prefill "$url " || true
+  exec "${SHELL:-zsh}" -l
+}
+
+# Main checkout of the repo that DIR is in, worktrees included; empty if none.
+cmd_repo_of() {
+  local common
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 0
+  [[ "$common" == */.git ]] && printf '%s\n' "${common%/.git}"
+  return 0
+}
+
+case "${1:-}" in
+  repos) cmd_repos ;;
+  repo-of) cmd_repo_of "${2:?usage: rex-wt repo-of DIR}" ;;
+  learn) cmd_learn "${2:?usage: rex-wt learn REPO_PATH}" ;;
+  rules) rules_for "${2:?usage: rex-wt rules REPO_PATH}" | jq . ;;
+  open)
+    [[ $# -eq 3 ]] || die "usage: rex-wt open REPO_PATH NUMBER"
+    # On failure, leave a shell in the repo so the tab isn't lost.
+    FALLBACK_DIR="$2"
+    trap 'die "command failed (line $LINENO)"' ERR
+    cmd_open "$2" "$3" ;;
+  *) echo "usage: rex-wt repos | repo-of DIR | open REPO_PATH NUMBER | rules REPO_PATH | learn REPO_PATH" >&2; exit 2 ;;
+esac
