@@ -10,6 +10,8 @@
 #   rex-wt rules REPO_PATH    show the branch rules for the repo, learning them first if needed
 #   rex-wt learn REPO_PATH    (re)learn the repo's branch rules with Claude
 #   rex-wt done               remove the worktree the current directory is in, then close its Rex tab
+#   rex-wt wt-info DIR        "top<TAB>branch<TAB>changed-file-count" if DIR is in a worktree under
+#                             ~/Developer/worktrees; prints nothing otherwise
 #   rex-wt stale              list worktrees under ~/Developer/worktrees with their PR state
 #   rex-wt remove PATH...     remove worktrees and their local branches (never forced)
 #
@@ -370,8 +372,14 @@ cmd_remove() {
     fi
     echo "  removed $wt"
     if [[ -n "$branch" ]]; then
+      local origin_base
+      origin_base="$(git -C "$main" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || true)"
       if git -C "$main" branch -d "$branch" >/dev/null 2>&1; then
         echo "  deleted branch $branch"
+      # branch -d checks the main checkout's HEAD, often behind origin; a tip already on
+      # origin's default branch (no commits of its own) holds nothing to lose.
+      elif [[ -n "$origin_base" ]] && git -C "$main" merge-base --is-ancestor "refs/heads/$branch" "$origin_base" 2>/dev/null; then
+        git -C "$main" branch -D "$branch" >/dev/null && echo "  deleted branch $branch (no commits beyond $origin_base)"
       else
         # Squash merges leave the branch "unmerged" to git; trust GitHub's word instead.
         local state; state="$(gh pr list --repo "$(gh_slug "$main")" --head "$branch" --state merged \
@@ -386,6 +394,15 @@ cmd_remove() {
     rmdir "$(dirname "$wt")" 2>/dev/null || true
   done
   return "$failed"
+}
+
+cmd_wt_info() {
+  local top branch n
+  top="$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" || return 0
+  case "$top" in "$WT_ROOT"/*) ;; *) return 0 ;; esac
+  branch="$(git -C "$top" branch --show-current)"
+  n="$(git -C "$top" status --porcelain | wc -l | tr -d ' ')"
+  printf '%s\t%s\t%s\n' "$top" "${branch:-(detached)}" "$n"
 }
 
 # Remove the worktree the current directory is in, then close this Rex tab.
@@ -434,6 +451,7 @@ case "${1:-}" in
       exec "$0" open "$repo" "$arg"
     fi ;;
   done) cmd_done ;;
+  wt-info) cmd_wt_info "${2:?usage: rex-wt wt-info DIR}" ;;
   repo-of) cmd_repo_of "${2:?usage: rex-wt repo-of DIR}" ;;
   learn) cmd_learn "${2:?usage: rex-wt learn REPO_PATH}" ;;
   rules) rules_for "${2:?usage: rex-wt rules REPO_PATH}" | jq . ;;

@@ -227,3 +227,84 @@ rex.action{
     if not w then error("cleanup tab: " .. tostring(werr), 0) end
   end,
 }
+
+-- Close Tab (worktree-aware) ---------------------------------------------------
+-- Cmd+W on a tab's only pane, in a worktree under ~/Developer/worktrees, asks
+-- whether to remove the worktree too (same as wtrm / `rex-wt done`). A worktree
+-- with uncommitted changes is never offered for removal. Anywhere else Cmd+W
+-- stays the built-in client.close. The tab's close button is not intercepted.
+
+local function window_of(view, block_id)
+  for _, w in ipairs((view and view.windows) or {}) do
+    local blocks = {}
+    for _, layer in ipairs(w.layers or {}) do
+      for _, b in ipairs(layer.blocks or {}) do blocks[#blocks + 1] = b.block_id end
+    end
+    for _, id in ipairs(blocks) do
+      if id == block_id then return w, #blocks end
+    end
+  end
+end
+
+local function block_cwd(block_id)
+  local p = rex.block.call("com.superlogical.terminal", "process", { block_id = block_id })
+  return p and ((p.foreground and p.foreground.cwd) or (p.ancestors and p.ancestors[1] and p.ancestors[1].cwd))
+end
+
+rex.action{
+  name = "close_worktree_aware",
+  title = "Close (Offer Worktree Removal)",
+  description = "Close the focused pane or tab; closing a worktree tab offers to remove the worktree.",
+  category = "Git",
+  keywords = "close tab worktree remove wtrm",
+  run = function(ctx)
+    if not (ctx.session_id and ctx.block_id) then return rex.client.queue("client.close") end
+    local win, nblocks = window_of(rex.call("session.view", { session_id = ctx.session_id }), ctx.block_id)
+    if not win or nblocks > 1 then return rex.client.queue("client.close") end
+
+    local cwd = block_cwd(ctx.block_id)
+    local r = cwd and rex.exec({ RexWt, "wt-info", cwd }, { timeout = 5 })
+    if not (r and r.ok) then return rex.client.queue("client.close") end
+    local top, branch, changed = r.stdout:match("^([^\t]+)\t([^\t]+)\t(%d+)")
+    if not top then return rex.client.queue("client.close") end
+
+    local items
+    if tonumber(changed) > 0 then
+      items = {
+        { id = "keep", title = "Close tab, keep worktree", icon = "branch",
+          subtitle = changed .. " uncommitted change(s): removal refused" },
+      }
+    else
+      items = {
+        { id = "remove", title = "Close tab and remove worktree", icon = "branch", subtitle = top },
+        { id = "keep", title = "Close tab, keep worktree", icon = "branch" },
+      }
+    end
+    local picked, why, detail = rex.ui.pick{ title = "Close " .. branch, items = items, confirm = "Close" }
+    if picked == nil then return no_answer(why, detail) end
+
+    local closed, cerr = rex.call("session.close_window", { session_id = ctx.session_id, window_id = win.window_id })
+    if not closed then error("close tab: " .. tostring(cerr), 0) end
+    if picked ~= "remove" then return end
+
+    -- Same as `rex-wt done`: never forced, branch deleted only when merged.
+    local res, err = rex.exec({ RexWt, "remove", top }, { timeout = 60 })
+    if not res then error("rex-wt remove: " .. tostring(err), 0) end
+    local lines = {}
+    for line in ((res.stdout or "") .. (res.stderr or "")):gmatch("[^\n]+") do
+      line = line:gsub("^%s+", "")
+      if not line:find("^→") then lines[#lines + 1] = line end
+    end
+    -- Rex has no toast API: a macOS notification, passed as argv so no quoting is needed.
+    rex.exec({
+      "/usr/bin/osascript",
+      "-e", "on run argv",
+      "-e", "display notification (item 2 of argv) with title (item 1 of argv)",
+      "-e", "end run",
+      res.ok and ("Worktree removed: " .. branch) or ("Worktree kept: " .. branch),
+      table.concat(lines, "\n"),
+    }, { timeout = 5 })
+  end,
+}
+
+rex.bind("cmd+w", "close_worktree_aware")
