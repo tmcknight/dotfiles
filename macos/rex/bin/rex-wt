@@ -4,8 +4,12 @@
 #   rex-wt repos              list GitHub repos under ~/Developer as "name<TAB>path<TAB>owner/repo"
 #   rex-wt repo-of DIR        main checkout of the repo DIR is in (works from a worktree)
 #   rex-wt open REPO_PATH N   create (or reuse) the worktree for issue/PR N, then start Claude in it
+#   rex-wt open REPO_PATH X   same for a branch name (has a slash, or exists) or a short description
+#   rex-wt new [X]            same as open, for the repo the current directory is in, in a new Rex tab;
+#                             no X makes up a branch name
 #   rex-wt rules REPO_PATH    show the branch rules for the repo, learning them first if needed
 #   rex-wt learn REPO_PATH    (re)learn the repo's branch rules with Claude
+#   rex-wt done               remove the worktree the current directory is in, then close its Rex tab
 #   rex-wt stale              list worktrees under ~/Developer/worktrees with their PR state
 #   rex-wt remove PATH...     remove worktrees and their local branches (never forced)
 #
@@ -142,6 +146,16 @@ issue_branch() { # rules num title "type,label1,label2"
   printf '%s' "$branch"
 }
 
+# origin's default branch as GitHub has it now, e.g. origin/dev. Call after fetching.
+# A clone's origin/HEAD is set once at clone time, so it is re-read from the remote.
+origin_default() {
+  git remote set-head origin --auto >/dev/null 2>&1 || true
+  local ref; ref="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null)" ||
+    die "can't tell origin's default branch"
+  git show-ref --verify --quiet "refs/remotes/$ref" || die "$ref is missing after fetch"
+  printf '%s' "$ref"
+}
+
 existing_worktree_for() { # repo branch -> path or empty
   git -C "$1" worktree list --porcelain |
     awk -v b="refs/heads/$2" '/^worktree /{p=substr($0,10)} $0=="branch " b {print p; exit}'
@@ -184,15 +198,80 @@ cmd_open() {
     if [[ -n "$found" ]]; then
       branch="$found"; base="origin/$branch"
     else
-      base="$(jq -r '.base // empty' <<<"$rules")"
-      if [[ -n "$base" ]] && git show-ref --verify --quiet "refs/remotes/origin/$base"; then
-        base="origin/$base"
-      else
-        base="$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null || echo origin/main)"
-      fi
+      base="$(origin_default)"
     fi
   fi
 
+  open_worktree "$repo" "$name" "$branch" "$base" "#$num $(slugify "$title" | cut -c1-24)" "$url "
+}
+
+# Branch for work with no issue: the repo's template with {num} dropped.
+named_branch() { # rules text
+  local rules="$1" desc branch
+  desc="$(slugify "$2")"
+  [[ -n "$desc" ]] || die "no usable branch name in: $2"
+  branch="$(jq -r --arg slug "$desc" '
+    (.default_type // "") as $type
+    | .template | gsub("\\{num\\}"; "") | gsub("\\{slug\\}"; $slug) | gsub("\\{type\\}"; $type)' <<<"$rules")"
+  # Dropped placeholders leave stray separators: "feature//x", "-x", "x/-y".
+  branch="$(sed -E 's#//+#/#g; s#[-_]*/[-_]*#/#g; s#--+#-#g; s#^[-_/]+##; s#[-_/]+$##' <<<"$branch")"
+  git check-ref-format --branch "$branch" >/dev/null 2>&1 || branch="$desc"
+  printf '%s' "$branch"
+}
+
+ADJECTIVES=(amber brisk calm clever crisp dapper eager fuzzy gentle golden hazy jolly keen lively lucky mellow nimble plucky quiet rapid rustic shiny snappy steady sunny swift tidy vivid witty zesty)
+NOUNS=(badger beacon bison comet cedar falcon fern gecko heron kestrel lantern lynx maple marmot meadow moose otter panda pebble puffin quokka raven sparrow spruce thistle tundra walrus willow wombat zephyr)
+
+# An adjective-noun branch name, from the repo's template, no branch has yet.
+made_up_branch() { # rules
+  local i branch
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    branch="$(named_branch "$1" "${ADJECTIVES[RANDOM % ${#ADJECTIVES[@]}]}-${NOUNS[RANDOM % ${#NOUNS[@]}]}")"
+    if ! git show-ref --verify --quiet "refs/heads/$branch" &&
+      ! git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+      printf '%s' "$branch"; return
+    fi
+  done
+  die "could not find an unused branch name"
+}
+
+# Worktree for a branch name or a short description, no issue or PR needed.
+# Empty text makes up a branch name.
+cmd_open_named() {
+  local repo="$1" text="$2"
+  cd "$repo"
+  local slug name; slug="$(gh_slug "$repo")"; name="$(basename "$repo")"
+  [[ -n "$slug" ]] || die "$repo has no GitHub origin"
+
+  echo "→ $slug: ${text:-(made-up branch)}"
+  echo "→ git fetch origin"
+  git fetch origin --prune --quiet
+
+  local branch base rules
+  rules="$(rules_for "$repo")"
+  if [[ -z "$text" ]]; then
+    branch="$(made_up_branch "$rules")"
+  # A valid ref that has a slash or already exists is taken as the branch itself.
+  elif git check-ref-format --branch "$text" >/dev/null 2>&1 &&
+    { [[ "$text" == */* ]] || git show-ref --verify --quiet "refs/heads/$text" ||
+      git show-ref --verify --quiet "refs/remotes/origin/$text"; }; then
+    branch="$text"
+  else
+    branch="$(named_branch "$rules" "$text")"
+  fi
+
+  if git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    base="origin/$branch"
+  else
+    base="$(origin_default)"
+  fi
+
+  open_worktree "$repo" "$name" "$branch" "$base" "$(slugify "${branch##*/}" | cut -c1-28)" ""
+}
+
+# Create or reuse the worktree for BRANCH, then run Claude in it.
+open_worktree() { # repo name branch base tab-title prefill
+  local repo="$1" name="$2" branch="$3" base="$4" label="$5" prefill="$6"
   local dir; dir="$(existing_worktree_for "$repo" "$branch")"
   if [[ -n "$dir" ]]; then
     echo "→ reusing worktree $dir"
@@ -212,13 +291,13 @@ cmd_open() {
   fi
 
   cd "$dir"
-  rex window rename "#$num $(slugify "$title" | cut -c1-24)" >/dev/null 2>&1 || true
+  rex window rename "$label" >/dev/null 2>&1 || true
 
   # --prefill puts the link in Claude's prompt without sending it. It is an
   # undocumented flag (Claude Code 2.1.337); if it ever goes away, Claude starts empty.
   # When Claude exits, the tab stays as a shell in the worktree.
   trap - ERR
-  claude --prefill "$url " || true
+  if [[ -n "$prefill" ]]; then claude --prefill "$prefill" || true; else claude || true; fi
   exec "${SHELL:-zsh}" -l
 }
 
@@ -309,6 +388,22 @@ cmd_remove() {
   return "$failed"
 }
 
+# Remove the worktree the current directory is in, then close this Rex tab.
+cmd_done() {
+  local top win out
+  top="$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null)" || die "$PWD is not in a git repo"
+  case "$top" in "$WT_ROOT"/*) ;; *) die "$top is not a worktree under $WT_ROOT" ;; esac
+  [[ -n "${REX_BLOCK:-}" ]] && win="$(rex whoami --json 2>/dev/null | jq -r '.window_id // empty')"
+  cd "$(cmd_repo_of "$top")"
+  out="$(cmd_remove "$top" 2>&1)" || { printf '%s\n' "$out"; exit 1; }
+  printf '%s\n' "$out"
+  [[ -n "${win:-}" ]] || return 0
+  if [[ "$out" == *"kept branch"* ]]; then
+    printf '\nPress Enter to close this tab. '; read -r _ || true
+  fi
+  rex window close "$win" >/dev/null
+}
+
 case "${1:-}" in
   repos) cmd_repos ;;
   stale) cmd_stale ;;
@@ -322,14 +417,31 @@ case "${1:-}" in
     else
       cmd_remove "$@"
     fi ;;
+  new)
+    shift; arg="$*"
+    repo="$(cmd_repo_of "$PWD")"; [[ -n "$repo" ]] || die "$PWD is not in a git repo"
+    if [[ -n "${REX_BLOCK:-}" ]]; then
+      win="$(rex run --json --cwd "$repo" --shell=none -- "$0" open "$repo" "$arg" | jq -r '.window_id // empty')"
+      sid="$(rex whoami --json 2>/dev/null | jq -r '.session_id // empty')"
+      # rex window focus moves only the server's focus; the app shows the tab via
+      # session.select, which it refuses unless Remote Control is on (Settings > General).
+      if [[ -n "$win" && -n "$sid" ]] &&
+        ! rex do session.select session_id="$sid" window_id="$win" >/dev/null 2>&1; then
+        rex window focus "$win" >/dev/null 2>&1 || true
+        echo "rex-wt: opened in a new tab; turn on Remote Control in Rex Settings > General to switch to it automatically" >&2
+      fi
+    else
+      exec "$0" open "$repo" "$arg"
+    fi ;;
+  done) cmd_done ;;
   repo-of) cmd_repo_of "${2:?usage: rex-wt repo-of DIR}" ;;
   learn) cmd_learn "${2:?usage: rex-wt learn REPO_PATH}" ;;
   rules) rules_for "${2:?usage: rex-wt rules REPO_PATH}" | jq . ;;
   open)
-    [[ $# -eq 3 ]] || die "usage: rex-wt open REPO_PATH NUMBER"
+    [[ $# -eq 3 ]] || die "usage: rex-wt open REPO_PATH NUMBER|BRANCH|DESCRIPTION"
     # On failure, leave a shell in the repo so the tab isn't lost.
     FALLBACK_DIR="$2"
     trap 'die "command failed (line $LINENO)"' ERR
-    cmd_open "$2" "$3" ;;
-  *) echo "usage: rex-wt repos | repo-of DIR | open REPO_PATH NUMBER | rules REPO_PATH | learn REPO_PATH | stale | remove PATH..." >&2; exit 2 ;;
+    if [[ "${3#\#}" =~ ^[0-9]+$ ]]; then cmd_open "$2" "$3"; else cmd_open_named "$2" "$3"; fi ;;
+  *) echo "usage: rex-wt repos | new [NUMBER|BRANCH|TEXT] | done | repo-of DIR | open REPO_PATH NUMBER|BRANCH|TEXT | rules REPO_PATH | learn REPO_PATH | stale | remove PATH..." >&2; exit 2 ;;
 esac

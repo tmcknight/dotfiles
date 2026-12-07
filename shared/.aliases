@@ -15,3 +15,7 @@ alias l.="eza -a -1 . | grep -E '^\.'"
 
 alias bu='brew update'
 alias buu='brew update && brew upgrade'
+# New git worktree + Claude in a new Rex tab: wt 5207 | wt task/tidy-ci | wt tidy ci caches
+alias wt='~/.config/rex/bin/rex-wt new'
+# Remove the current worktree (never forced) and close its Rex tab.
+alias wtrm='~/.config/rex/bin/rex-wt done'

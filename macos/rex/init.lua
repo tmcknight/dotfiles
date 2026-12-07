@@ -2,13 +2,14 @@
 -- No source key bindings needed a Rex binding; Rex defaults stay in effect.
 -- cmd+k keeps Rex's session picker (user's choice).
 
--- New Worktree from Issue/PR ---------------------------------------------------
--- Enter an issue or PR number; opens a tab in the repo's session (session label
--- = repo folder name, created if missing). The repo comes from the focused
--- pane's directory (worktrees included), else the session's label, else a
--- picker. "…(Pick Repo)" always asks. The tab runs bin/rex-wt, which fetches
--- origin, creates or reuses the worktree under ~/Developer/worktrees/<repo>/,
--- and starts Claude with the link prefilled.
+-- New Worktree ------------------------------------------------------------------
+-- Enter an issue or PR number, a branch name, or a short description; opens a
+-- tab in the repo's session (session label = repo folder name, created if
+-- missing). The repo comes from the focused pane's directory (worktrees
+-- included), else the session's label, else a picker. "…(Pick Repo)" always
+-- asks. The tab runs bin/rex-wt, which fetches origin, creates or reuses the
+-- worktree under ~/Developer/worktrees/<repo>/, and starts Claude (with the
+-- issue/PR link prefilled when there is one).
 
 local RexWt = os.getenv("HOME") .. "/.config/rex/bin/rex-wt"
 
@@ -82,29 +83,31 @@ local function new_worktree(ctx, always_pick)
   local repo = (not always_pick) and current_repo(ctx, repos) or pick_repo(repos)
   if not repo then return end
 
-  local num, why, detail = rex.ui.input{
-    title = repo.slug .. ": issue or PR number", placeholder = "e.g. 5207", confirm = "Open worktree",
+  local input, why, detail = rex.ui.input{
+    title = repo.slug .. ": issue/PR number, branch, or description",
+    placeholder = "e.g. 5207, task/tidy-ci, tidy ci caches; empty makes one up", confirm = "Open worktree",
   }
-  if num == nil then return no_answer(why, detail) end
-  num = num:gsub("^%s*#?", ""):gsub("%s+$", "")
-  if not num:match("^%d+$") then error("not a number: " .. num, 0) end
+  if input == nil then return no_answer(why, detail) end
+  input = input:gsub("^%s+", ""):gsub("%s+$", "")
+  local num = input:match("^#?(%d+)$")
+  local tab = num and ("#" .. num) or (input == "" and "new worktree") or input:sub(1, 28)
 
   local layout = rex.layout.block{
     flavor = "com.superlogical.terminal.shell",
-    options = { command = { RexWt, "open", repo.path, num }, cwd = repo.path },
+    options = { command = { RexWt, "open", repo.path, num or input }, cwd = repo.path },
   }
 
   local sid, wid = session_by_label(repo.name), nil
   if sid then
     local w, werr = rex.call("session.new_window", {
-      session_id = sid, layout = layout, window_label = "#" .. num, focus = true,
+      session_id = sid, layout = layout, window_label = tab, focus = true,
     })
     if not w then error("new tab: " .. tostring(werr), 0) end
     wid = w.window_id
   else
     local res, cerr = rex.call("session.create", {
       label = repo.name,
-      initial_windows = { { layout = layout, window_label = "#" .. num } },
+      initial_windows = { { layout = layout, window_label = tab } },
     })
     if not res then error("new session: " .. tostring(cerr), 0) end
     sid = res.session_id
@@ -118,8 +121,8 @@ end
 
 rex.action{
   name = "gh_worktree",
-  title = "New Worktree from Issue/PR",
-  description = "Enter an issue or PR number for the current repo and open its worktree in a new tab.",
+  title = "New Worktree",
+  description = "Enter an issue/PR number, branch, or description for the current repo and open its worktree in a new tab.",
   category = "Git",
   keywords = "github issue pull request pr branch worktree",
   run = function(ctx) new_worktree(ctx, false) end,
@@ -127,8 +130,8 @@ rex.action{
 
 rex.action{
   name = "gh_worktree_pick",
-  title = "New Worktree from Issue/PR (Pick Repo)",
-  description = "Pick a repo, enter an issue or PR number, and open its worktree in a new tab.",
+  title = "New Worktree (Pick Repo)",
+  description = "Pick a repo, enter an issue/PR number, branch, or description, and open its worktree in a new tab.",
   category = "Git",
   keywords = "github issue pull request pr branch worktree repo",
   run = function(ctx) new_worktree(ctx, true) end,
