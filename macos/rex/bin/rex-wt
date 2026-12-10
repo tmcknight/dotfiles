@@ -357,8 +357,27 @@ cmd_stale() {
   done
 }
 
+# "PID command" for each process whose working directory is inside $1, except this script
+# and its ancestors (the shell `rex-wt done` runs from).
+procs_in() {
+  local wt="$1" skip=" " p=$$ line pid="" cmd="" path
+  while [[ -n "$p" && "$p" != 0 && "$p" != 1 ]]; do
+    skip+="$p "; p="$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')"
+  done
+  { lsof -a -d cwd -F pcn 2>/dev/null || true; } | while IFS= read -r line; do
+    case "$line" in
+      p*) pid="${line#p}" ;;
+      c*) cmd="${line#c}" ;;
+      n*)
+        path="${line#n}"
+        [[ "$path" == "$wt" || "$path" == "$wt"/* ]] || continue
+        [[ "$skip" == *" $pid "* ]] || echo "$pid $cmd" ;;
+    esac
+  done
+}
+
 cmd_remove() {
-  local wt main branch failed=0
+  local wt main branch busy try failed=0
   for wt in "$@"; do
     wt="${wt%/}"
     case "$wt" in "$WT_ROOT"/*) ;; *) echo "✗ $wt: not under $WT_ROOT, skipped"; failed=1; continue ;; esac
@@ -366,6 +385,18 @@ cmd_remove() {
     if [[ -z "$main" ]]; then echo "✗ $wt: not a git worktree, skipped"; failed=1; continue; fi
     branch="$(git -C "$wt" branch --show-current)"
     echo "→ $(basename "$main"): ${branch:-(detached)}"
+    # A clean tree can still be in use by another tab, a Claude session or a background job.
+    # Retried briefly because a just-closed tab's shell takes a moment to exit.
+    for try in 1 2 3 4 5 6; do
+      busy="$(procs_in "$wt")"
+      [[ -z "$busy" ]] && break
+      sleep 0.5
+    done
+    if [[ -n "$busy" ]]; then
+      echo "  ✗ kept: still in use by"
+      head -8 <<<"$busy" | sed 's/^/    /'
+      failed=1; continue
+    fi
     # No --force: git refuses a worktree with changes, which is the point.
     if ! git -C "$main" worktree remove "$wt"; then
       echo "  ✗ kept (see above)"; failed=1; continue
