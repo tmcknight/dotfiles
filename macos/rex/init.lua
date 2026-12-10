@@ -231,7 +231,8 @@ rex.action{
 -- Close Tab (worktree-aware) ---------------------------------------------------
 -- Cmd+W on a tab's only pane, in a worktree under ~/Developer/worktrees, asks
 -- whether to remove the worktree too (same as wtrm / `rex-wt done`). A worktree
--- with uncommitted changes is never offered for removal. Anywhere else Cmd+W
+-- with uncommitted changes is never offered for removal, and no prompt shows
+-- while another pane in any tab is still in the worktree. Anywhere else Cmd+W
 -- stays the built-in client.close. The tab's close button is not intercepted.
 
 local function window_of(view, block_id)
@@ -267,6 +268,9 @@ rex.action{
     if not (r and r.ok) then return rex.client.queue("client.close") end
     local top, branch, changed = r.stdout:match("^([^\t]+)\t([^\t]+)\t(%d+)")
     if not top then return rex.client.queue("client.close") end
+    for _, b in ipairs(blocks_in(top)) do
+      if b.block_id ~= ctx.block_id then return rex.client.queue("client.close") end
+    end
 
     local items
     if tonumber(changed) > 0 then
