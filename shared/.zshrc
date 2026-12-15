@@ -85,7 +85,6 @@ if [ -d /opt/homebrew/opt/libpq/bin ]; then export PATH="/opt/homebrew/opt/libpq
 
 # The .NET installer's /etc/paths.d entry is a literal "~/.dotnet/tools"; path_helper never expands it.
 path=("${path[@]/#\~\//$HOME/}")
-# Global tools (aspire, ilspycmd) find the runtime through DOTNET_ROOT, not PATH.
-export DOTNET_ROOT=/opt/homebrew/opt/dotnet/libexec
-# ilspycmd targets the .NET 10 runtime; only 11 is installed.
-alias ilspycmd="DOTNET_ROLL_FORWARD=Major ilspycmd"
+# Global tools find the runtime through DOTNET_ROOT, not PATH. The dotnet-sdk casks put every SDK here;
+# Homebrew's dotnet formula stays unlinked, installed only for powershell.
+export DOTNET_ROOT=/usr/local/share/dotnet
